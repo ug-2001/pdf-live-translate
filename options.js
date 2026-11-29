@@ -68,10 +68,11 @@ $("test").addEventListener("click", async () => {
   }
 });
 
-$("clearCache").addEventListener("click", () => {
-  // The viewer page owns the cache; ask it in a later version. Clear here too.
-  const n = clearCache();
-  setMsg(`已清空本页缓存 ${n} 条（PDF 标签页内的缓存需重新加载阅读器后再清）`, "ok");
+$("clearCache").addEventListener("click", async () => {
+  // IndexedDB is shared by every page of this extension, so this clears the
+  // cache the reader tabs use as well - they just need a refresh to re-request.
+  const n = await clearCache();
+  setMsg(`已清空翻译缓存 ${n} 条（已打开的阅读器标签页刷新后重新翻译）`, "ok");
 });
 
 fill();

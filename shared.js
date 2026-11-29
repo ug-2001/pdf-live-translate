@@ -2,7 +2,7 @@
 // Used by options.js (test connection) and viewer.js (live translation).
 
 export const DEFAULTS = {
-  provider: "openai",
+  provider: "google",
   baseUrl: "https://api.deepseek.com",
   model: "deepseek-chat",
   apiKey: "",
@@ -27,7 +27,9 @@ export async function saveSettings(patch) {
 /* Cache                                                              */
 /* ------------------------------------------------------------------ */
 
-const CACHE_PREFIX = "pdt:";
+const CACHE_PREFIX = "pdt:"; // legacy localStorage prefix (still read for old entries)
+const CACHE_DB = "pdt-cache-v1";
+const CACHE_STORE = "tr";
 
 export function hashKey(settings, text) {
   // Small, stable, dependency-free string hash (FNV-1a 32-bit + length).
@@ -40,30 +42,133 @@ export function hashKey(settings, text) {
   return `${settings.provider}|${settings.model}|${settings.target}|${text.length}|${h}`;
 }
 
-export function cacheGet(settings, text) {
+/* IndexedDB-backed cache. Unlike localStorage it survives restarts with a
+   capacity far beyond 5 MB, so a whole book stays translated. */
+let dbPromise = null;
+const memCache = new Map();
+
+function openDb() {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(CACHE_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(CACHE_STORE)) db.createObjectStore(CACHE_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return dbPromise;
+}
+
+function idbGet(key) {
+  return openDb().then((db) => {
+    if (!db) return "";
+    return new Promise((resolve) => {
+      try {
+        const rq = db.transaction(CACHE_STORE, "readonly").objectStore(CACHE_STORE).get(key);
+        rq.onsuccess = () => resolve(rq.result || "");
+        rq.onerror = () => resolve("");
+      } catch {
+        resolve("");
+      }
+    });
+  });
+}
+
+function idbSet(key, value) {
+  return openDb().then((db) => {
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CACHE_STORE, "readwrite");
+        tx.objectStore(CACHE_STORE).put(value, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  });
+}
+
+function legacyGet(key) {
   try {
-    return localStorage.getItem(CACHE_PREFIX + hashKey(settings, text)) || "";
+    return localStorage.getItem(CACHE_PREFIX + key) || "";
   } catch {
     return "";
   }
 }
 
-export function cacheSet(settings, text, translated) {
-  try {
-    localStorage.setItem(CACHE_PREFIX + hashKey(settings, text), translated);
-  } catch {
-    /* quota - ignore */
+export async function cacheGet(settings, text) {
+  const key = hashKey(settings, text);
+  if (memCache.has(key)) return memCache.get(key);
+  let value = await idbGet(key);
+  if (!value) value = legacyGet(key);
+  if (value) memCache.set(key, value);
+  return value;
+}
+
+export async function cacheSet(settings, text, translated) {
+  const key = hashKey(settings, text);
+  memCache.set(key, translated);
+  const ok = await idbSet(key, translated);
+  if (!ok) {
+    try {
+      localStorage.setItem(CACHE_PREFIX + key, translated);
+    } catch {
+      /* quota - ignore */
+    }
   }
 }
 
-export function clearCache() {
-  const keys = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k && k.startsWith(CACHE_PREFIX)) keys.push(k);
+export async function cacheCount() {
+  const db = await openDb();
+  if (!db) return 0;
+  return new Promise((resolve) => {
+    try {
+      const rq = db.transaction(CACHE_STORE, "readonly").objectStore(CACHE_STORE).count();
+      rq.onsuccess = () => resolve(rq.result || 0);
+      rq.onerror = () => resolve(0);
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
+export async function clearCache() {
+  const count = await cacheCount();
+  memCache.clear();
+  const db = await openDb();
+  if (db) {
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CACHE_STORE, "readwrite");
+        tx.objectStore(CACHE_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
   }
-  keys.forEach((k) => localStorage.removeItem(k));
-  return keys.length;
+  try {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CACHE_PREFIX)) keys.push(k);
+    }
+    keys.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    /* ignore */
+  }
+  return count;
 }
 
 /* ------------------------------------------------------------------ */

@@ -40,6 +40,7 @@ const state = {
   queue: [],
   inflight: 0,
   done: 0,
+  hits: 0, // blocks restored straight from cache
   total: 0,
   dpr: Math.min(2, window.devicePixelRatio || 1),
   sourceName: "",
@@ -116,6 +117,7 @@ async function boot() {
   });
   wireDragAndDrop();
   window.addEventListener("resize", debounce(reflowAll, 300));
+  window.addEventListener("scroll", pruneQueue, { passive: true });
 
   if (fileUrl) {
     openRemote(fileUrl, params.get("name") || "");
@@ -179,6 +181,7 @@ async function openArrayBuffer(data) {
   state.pdf = doc;
   state.done = 0;
   state.total = 0;
+  state.hits = 0;
   state.queue = [];
   state.inflight = 0;
   state.pages = [];
@@ -295,14 +298,14 @@ async function renderPage(pageNo) {
   layoutPage(rec);
   state.total += blocks.length;
 
-  for (const b of blocks) {
-    const cached = cacheGet(state.settings, b.text);
-    if (cached) {
-      fillBlock(b, cached);
-    } else if (state.settings.autoTranslate) {
-      blockObserver.observe(b.el);
-    }
-  }
+  // Restore already-translated blocks in parallel, then lay out once.
+  const cachedList = await Promise.all(blocks.map((b) => cacheGet(state.settings, b.text)));
+  blocks.forEach((b, i) => {
+    const cached = cachedList[i];
+    if (cached) fillBlock(b, cached, true, true);
+    else if (state.settings.autoTranslate) blockObserver.observe(b.el);
+  });
+  if (state.mode === "image" && cachedList.some(Boolean)) layoutPage(rec);
   updateStatus();
 }
 
@@ -348,7 +351,7 @@ function createBlockEl(rec, b) {
       row.classList.remove("error");
       tr.textContent = "…";
       zh.textContent = "…";
-      enqueue(b);
+      enqueue(b, true); // the reader explicitly asked for this block: jump the queue
     }
   };
   el.addEventListener("click", retry);
@@ -405,7 +408,13 @@ const blockObserver = new IntersectionObserver(
       if (!entry.isIntersecting) continue;
       const id = entry.target.dataset.id;
       const block = state.blocksById?.get(id);
-      if (block && block.state === "idle") enqueue(block);
+      if (block && block.state === "idle") {
+        // Blocks already on screen go to the front of the queue: whatever the
+        // reader is looking at right now always gets translated first.
+        const r = entry.boundingClientRect;
+        const onScreen = r.bottom > 0 && r.top < window.innerHeight;
+        enqueue(block, onScreen);
+      }
       blockObserver.unobserve(entry.target);
     }
   },
@@ -414,14 +423,42 @@ const blockObserver = new IntersectionObserver(
 
 state.blocksById = new Map();
 
-function enqueue(block) {
+function enqueue(block, urgent = false) {
   if (block.state !== "idle") return;
   block.state = "queued";
-  state.queue.push(block);
+  if (urgent) state.queue.unshift(block);
+  else state.queue.push(block);
   block.el.classList.remove("error");
   block.el.classList.add("pending");
   pump();
 }
+
+// Dropping queued-but-not-started blocks that are far off screen keeps a long
+// jump from being held up by pages the reader has scrolled past.
+const pruneQueue = debounce(() => {
+  if (!state.queue.length) return;
+  const h = window.innerHeight;
+  const keep = [];
+  let dropped = 0;
+  for (const b of state.queue) {
+    const r = b.el.getBoundingClientRect();
+    const farAway = r.bottom < -h * 0.5 || r.top > h * 2;
+    if (b.state === "queued" && farAway) {
+      b.state = "idle";
+      b.el.classList.remove("pending");
+      b.trEl.textContent = state.settings?.autoTranslate ? "…" : "点一下翻译这段";
+      b.zhEl.textContent = state.settings?.autoTranslate ? "…" : "点一下翻译这段";
+      blockObserver.observe(b.el); // re-watch it so scrolling back triggers it again
+      dropped++;
+      continue;
+    }
+    keep.push(b);
+  }
+  if (dropped) {
+    state.queue = keep;
+    updateStatus();
+  }
+}, 500);
 
 async function pump() {
   const settings = state.settings;
@@ -469,7 +506,7 @@ async function pump() {
   updateStatus();
 }
 
-function fillBlock(b, text) {
+function fillBlock(b, text, fromCache = false, skipLayout = false) {
   b.state = "done";
   b.el.classList.remove("pending", "error");
   b.el.classList.add("done");
@@ -477,8 +514,9 @@ function fillBlock(b, text) {
   b.zhEl.classList.remove("pending", "error");
   b.zhEl.textContent = text;
   state.done++;
+  if (fromCache) state.hits++;
   const rec = state.pages[b.pageNo - 1];
-  if (rec && state.mode === "image") layoutPage(rec);
+  if (!skipLayout && rec && state.mode === "image") layoutPage(rec);
   updateStatus();
 }
 
@@ -496,7 +534,8 @@ function markError(b, msg) {
 
 function updateStatus() {
   const q = state.queue.length;
-  statusEl.textContent = `${state.done}/${state.total} 段已译${q ? ` · 队列 ${q}` : ""}`;
+  const hit = state.hits ? ` · 缓存 ${state.hits}` : "";
+  statusEl.textContent = `${state.done}/${state.total} 段已译${hit}${q ? ` · 队列 ${q}` : ""}`;
 }
 
 function setStatus(text, isError = false) {
