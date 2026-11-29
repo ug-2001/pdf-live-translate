@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PDF Live Translate",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "minimum_chrome_version": "116",
   "description": "Open PDF in a built-in reader and translate paragraphs into Chinese as they scroll into view. Bring your own key.",
   "permissions": ["storage", "tabs", "activeTab", "scripting"],

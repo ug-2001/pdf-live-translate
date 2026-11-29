@@ -5,6 +5,7 @@
 import * as pdfjsLib from "./vendor/pdf.min.mjs";
 import {
   getSettings,
+  saveSettings,
   translateBatch,
   makeBatches,
   cacheGet,
@@ -73,6 +74,23 @@ async function boot() {
 
   $("showTr").addEventListener("change", (e) => {
     document.body.classList.toggle("hide-tr", !e.target.checked);
+  });
+  // Auto-translate is a saved setting; surface it here so it can never silently
+  // end up off (that is what "点一下翻译这段" everywhere means).
+  const autoTrEl = $("autoTr");
+  autoTrEl.checked = !!state.settings.autoTranslate;
+  autoTrEl.addEventListener("change", async (e) => {
+    const on = e.target.checked;
+    state.settings.autoTranslate = on;
+    await saveSettings({ autoTranslate: on });
+    for (const b of state.blocksById?.values() || []) {
+      if (b.state !== "idle") continue;
+      if (on) blockObserver.observe(b.el);
+      else if (!b.el.classList.contains("done")) {
+        b.trEl.textContent = "";
+        b.zhEl.textContent = "点一下翻译这段";
+      }
+    }
   });
   $("showPage").checked = state.showPage;
   $("showPage").addEventListener("change", (e) => {
