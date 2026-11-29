@@ -42,6 +42,9 @@ const state = {
   inflight: 0,
   done: 0,
   hits: 0, // blocks restored straight from cache
+  pauseUntil: 0, // 429 cooldown deadline
+  paused: false,
+  resumeTimer: null,
   total: 0,
   dpr: Math.min(2, window.devicePixelRatio || 1),
   sourceName: "",
@@ -200,6 +203,12 @@ async function openArrayBuffer(data) {
   state.done = 0;
   state.total = 0;
   state.hits = 0;
+  state.pauseUntil = 0;
+  state.paused = false;
+  if (state.resumeTimer) {
+    clearTimeout(state.resumeTimer);
+    state.resumeTimer = null;
+  }
   state.queue = [];
   state.inflight = 0;
   state.pages = [];
@@ -478,9 +487,35 @@ const pruneQueue = debounce(() => {
   }
 }, 500);
 
+function scheduleResume(ms) {
+  if (state.resumeTimer || state.paused) return;
+  state.paused = true;
+  state.resumeTimer = setTimeout(() => {
+    state.resumeTimer = null;
+    state.paused = false;
+    const left = (state.pauseUntil || 0) - Date.now();
+    if (left > 0) {
+      scheduleResume(left);
+      return;
+    }
+    state.pauseUntil = 0;
+    updateStatus();
+    pump();
+  }, Math.max(600, ms));
+}
+
 async function pump() {
   const settings = state.settings;
-  const MAX_INFLIGHT = 2;
+  // The free Google endpoint rate-limits parallel batches, so keep one in flight.
+  const MAX_INFLIGHT = settings.provider === "google" ? 1 : 2;
+
+  if (state.pauseUntil && Date.now() < state.pauseUntil) {
+    const left = state.pauseUntil - Date.now();
+    setStatus(`接口限流，${Math.ceil(left / 1000)} 秒后自动继续（已译 ${state.done} 段）`, true);
+    scheduleResume(left);
+    return;
+  }
+
   while (state.inflight < MAX_INFLIGHT && state.queue.length) {
     // Take a batch from the head of the queue.
     const head = state.queue[0];
@@ -510,6 +545,21 @@ async function pump() {
         }
       })
       .catch((err) => {
+        if (err?.rateLimited && !state.pauseUntil) {
+          // Not a real failure: put the batch back at the front and cool down.
+          const cool = Math.max(5000, err.retryAfterMs || 15000);
+          state.pauseUntil = Date.now() + cool;
+          batch.forEach((b) => {
+            b.state = "idle";
+            b.el.classList.remove("pending");
+            b.trEl.textContent = "";
+            b.zhEl.textContent = "排队等限流解除…";
+          });
+          state.queue.unshift(...batch);
+          setStatus(`免费接口限流（${err.message}），${Math.ceil(cool / 1000)} 秒后自动继续`, true);
+          scheduleResume(cool);
+          return;
+        }
         const msg = err?.message || String(err);
         for (const b of batch) markError(b, msg);
         setStatus("翻译出错：" + msg, true);

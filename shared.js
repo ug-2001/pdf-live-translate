@@ -244,16 +244,62 @@ async function translateViaOpenAI(segments, settings, signal) {
   return out;
 }
 
+/* The free Google endpoint throttles hard (HTTP 429) when it sees a burst of
+   requests, so every call is paced and retried with backoff; a sustained block
+   is surfaced as a rateLimited error so the caller can pause and resume. */
+let googleGate = Promise.resolve();
+let googleNextAt = 0;
+
+const GOOGLE_MIN_INTERVAL_MS = 320;
+
+function throughGoogleGate(fn) {
+  const run = () => fn();
+  const p = googleGate.then(run, run);
+  googleGate = p.then(
+    () => {},
+    () => {},
+  );
+  return p;
+}
+
+async function paceGoogle(minMs) {
+  const now = Date.now();
+  const wait = googleNextAt - now;
+  googleNextAt = Math.max(now, googleNextAt) + minMs;
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+}
+
 async function translateViaGoogle(segments, settings, signal) {
   const out = new Map();
+  const lang = settings.target.includes("中") ? "zh-CN" : "zh-CN";
   for (const seg of segments) {
-    const lang = settings.target.includes("中") ? "zh-CN" : "zh-CN";
     const url =
       "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto" +
       `&tl=${lang}&dt=t&q=` +
       encodeURIComponent(seg.text);
-    const res = await fetch(url, { signal });
-    if (!res.ok) throw new Error(`Google translate HTTP ${res.status}`);
+
+    let res = null;
+    for (let attempt = 0; ; attempt++) {
+      await throughGoogleGate(() => paceGoogle(GOOGLE_MIN_INTERVAL_MS));
+      res = await fetch(url, { signal });
+      if (res.ok) break;
+
+      const status = res.status;
+      const retryable = status === 429 || status === 403 || status >= 500;
+      if (!retryable) throw new Error(`Google translate HTTP ${status}`);
+
+      if (attempt >= 2) {
+        const headerSec = Number(res.headers.get("retry-after"));
+        const err = new Error(`Google translate HTTP ${status}（免费接口限流）`);
+        err.rateLimited = true;
+        err.retryAfterMs = headerSec > 0 ? headerSec * 1000 : 15000 + Math.random() * 10000;
+        throw err;
+      }
+      const cool = 2500 * (attempt + 1) + Math.random() * 1200;
+      googleNextAt = Date.now() + cool;
+      await new Promise((r) => setTimeout(r, cool));
+    }
+
     const data = await res.json();
     const joined = (data?.[0] || [])
       .map((part) => (Array.isArray(part) ? part[0] : ""))
